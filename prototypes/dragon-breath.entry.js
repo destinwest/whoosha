@@ -4,14 +4,14 @@
 //   node prototypes/dragon-breath.inline.mjs /tmp/db.js
 // The game itself lives in src/components/games/dragon/ — this only mirrors
 // DragonGame.jsx's chrome (start card, cue text, flame button) in plain DOM.
-import { createDragonScene, LANTERN_COUNT } from '../src/components/games/dragon/dragonScene'
+import { createDragonScene } from '../src/components/games/dragon/dragonScene'
 import { createBreathInput } from '../src/components/games/dragon/breathInput'
 import { createFireSound } from '../src/components/games/dragon/fireSound'
 import { getSharedAudioContext, unlockSharedAudioContext } from '../src/sound/sharedContext'
 
 const $ = (id) => document.getElementById(id)
-const CUES = { inhale: 'Breathe in big…', exhale: 'Now breathe out like a dragon!', finale: 'All the lanterns are glowing' }
-let mode = null, sound = null, lit = 0
+const CUES = { inhale: 'Breathe in big…', exhale: 'Now breathe out like a dragon!', wake: 'Your friend is waking up!', finale: 'Hello, friend!' }
+let mode = null, sound = null
 
 const input = createBreathInput(getSharedAudioContext)
 const scene = createDragonScene({
@@ -24,7 +24,6 @@ const scene = createDragonScene({
       ? (mode === 'mic' ? 'Blow toward the phone, or hold the flame button' : 'Hold the flame button while you breathe out')
       : (CUES[p] ?? '')
   },
-  onLanternLit: (i) => { lit = i + 1; $('count').textContent = `${lit} of ${LANTERN_COUNT} lanterns` },
   onFinished: () => { $('done').style.display = 'flex'; sound?.fadeOut(2); input.stopMic() },
 })
 

@@ -1,39 +1,46 @@
 // ── dragonScene ───────────────────────────────────────────────────────────────
 // Dragon Breath game engine: plain Canvas 2D, no React. DragonGame.jsx (and the
 // standalone prototype) own the DOM; this owns layout, the baked background,
-// the per-frame loop, the round state machine, fire particles and lanterns.
+// the per-frame loop, the round state machine, fire particles and the ice.
 //
-// Round loop (5 lanterns):
+// Story: a friend dragon is asleep, frozen in a block of ice. Each breath of
+// dragon fire melts the block a little more; after MELT_BREATHS breaths the
+// ice is gone and the friend wakes up.
+//
+// Round loop:
 //   ready ─(start)→ inhale (paced, INHALE_MS) → exhale (waits for breath; fire
-//   follows the breath-strength signal) → blep → rest → inhale … → finale
+//   follows the breath-strength signal) → settle → rest → inhale … → wake → finale
 //
-// Each exhale pours heat into the current lantern. Heat carries over between
-// breaths, so a short breath still counts; a full breath lights one lantern.
-// At most one lantern lights per breath, so the rhythm stays one-breath-one-light.
+// Each exhale pours heat into the ice. Heat carries over between breaths, so a
+// short breath still counts, but one breath melts at most one step, so the
+// rhythm stays one breath, one step.
 //
-// Layers (POLISH layering rules): one baked bg canvas (sky, hills, posts,
-// stars) redrawn only on resize, one game canvas drawn per frame. Fire uses
-// 3 pre-baked radial sprites drawn with drawImage under 'lighter'; lanterns use
-// pre-baked glow sprites. No per-frame allocation in the particle loop.
-// Estimated per-frame cost: dragon ~30 path ops, ≤220 sprite draws, 5 lanterns
-// — roughly 1–2ms JS on an iPhone 12 (estimate; needs an on-device check).
+// Layers (POLISH layering rules): one baked bg canvas (sky, hills, ground)
+// redrawn only on resize, one game canvas drawn per frame. Fire and steam are
+// pre-baked radial sprites drawn with drawImage; no per-frame allocation in
+// the particle loops. Estimated per-frame cost: two dragons ~60 path ops, ice
+// ~20 path ops + 1 linear gradient, ≤220 fire + ≤40 steam + ≤24 drips —
+// roughly 1.5–2.5ms JS on an iPhone 12 (estimate; needs an on-device check).
 
-import { drawDragon, mouthPoint, DRAGON_W, DRAGON_H } from './dragonRig'
+import { drawDragon, mouthPoint, DRAGON_W, DRAGON_H, FRIEND_PALETTE } from './dragonRig'
 
-export const LANTERN_COUNT = 5
+export const MELT_BREATHS = 5
 const INHALE_MS        = 4000
-const BLEP_MS          = 1500
+const SETTLE_MS        = 1000
 const REST_MS          = 1400
-const FINALE_MS        = 5200
-const LANTERN_HEAT     = 1.0    // strength·seconds to light one lantern (≈2s of a medium breath)
+const WAKE_MS          = 3600   // ice falls away → friend wakes and hops
+const FINALE_MS        = 3200
+const STEP_HEAT        = 1.0    // strength·seconds per melt step (≈2s of a medium breath)
 const EXHALE_ON        = 0.18   // strength that counts as "breathing fire"
 const EXHALE_OFF       = 0.07
 const EXHALE_END_MS    = 380    // quiet this long after fire → breath is over
-const EXHALE_MIN_MS    = 350    // ignore blips shorter than this
-const EXHALE_MAX_MS    = 7000   // fire auto-ends after this long
-const HINT_AFTER_MS    = 5000   // nudge if no breath arrives
+const EXHALE_MIN_MS    = 350
+const EXHALE_MAX_MS    = 7000
+const HINT_AFTER_MS    = 5000
 const MAX_PARTICLES    = 220
-const LIGHT_UP_MS      = 900
+const STEAM            = 40
+const DRIPS            = 24
+const FRIEND_SCALE     = 0.52   // friend size relative to the player's dragon
 
 const clamp01 = (v) => (v < 0 ? 0 : v > 1 ? 1 : v)
 const easeInOut = (x) => 0.5 - 0.5 * Math.cos(Math.PI * clamp01(x))
@@ -49,7 +56,6 @@ function makeSprite(size, stops) {
   return c
 }
 
-// Seeded PRNG so the baked stars don't reshuffle on every resize.
 function rng(seed) {
   let s = seed >>> 0
   return () => ((s = (s * 1664525 + 1013904223) >>> 0) / 4294967296)
@@ -58,42 +64,22 @@ function rng(seed) {
 // ── Layout ─────────────────────────────────────────────────────────────────
 function computeLayout(w, h) {
   const portrait = h > w * 1.1
-  const ds = Math.min((w * (portrait ? 0.56 : 0.42)) / DRAGON_W, (h * 0.40) / DRAGON_H)
-  const groundY = h * (portrait ? 0.84 : 0.86)
-  const dragonX = Math.max(160 * ds, w * (portrait ? 0.34 : 0.24))
-  const mouthY = groundY - 140 * ds
-  const lanternR = Math.max(16, Math.min(34, Math.min(w, h) * 0.05))
-  // Portrait: the string runs in from off-screen left (no left post — it would
-  // spear the dragon) and the lanterns hang only on the part of it in front of
-  // the dragon's face, so the fire always goes forward-and-up.
-  let x0, x1, y0, y1, sag, u0, u1, leftPost
-  if (portrait) {
-    x0 = -w * 0.1; x1 = w * 0.94
-    y0 = h * 0.16; y1 = h * 0.30
-    sag = h * 0.06
-    u0 = 0.46; u1 = 0.94; leftPost = false
-  } else {
-    x0 = Math.max(dragonX + 120 * ds, w * 0.46); x1 = w * 0.95
-    y0 = Math.max(h * 0.16, mouthY - h * 0.34); y1 = y0 - h * 0.04
-    sag = h * 0.08
-    u0 = 1 / (LANTERN_COUNT + 1); u1 = 1 - u0; leftPost = true
-  }
-  const lanterns = []
-  for (let i = 0; i < LANTERN_COUNT; i++) {
-    const u = u0 + (u1 - u0) * i / (LANTERN_COUNT - 1)
-    // quadratic string: ends (x0,y0)-(x1,y1), control pulled down by 2·sag
-    const cx = (x0 + x1) / 2, cy = (y0 + y1) / 2 + sag * 2
-    const sx = (1 - u) * (1 - u) * x0 + 2 * u * (1 - u) * cx + u * u * x1
-    const sy = (1 - u) * (1 - u) * y0 + 2 * u * (1 - u) * cy + u * u * y1
-    lanterns.push({ sx, sy, drop: lanternR * (1.1 + 0.5 * ((i * 7) % 3) / 2) })
-  }
-  return { w, h, portrait, ds, groundY, dragonX, lanternR, string: { x0, y0, x1, y1, sag, leftPost }, lanterns }
+  // the two characters side by side need ~470 dragon-units of width
+  const ds = portrait
+    ? Math.min((w * 0.94) / 470, (h * 0.36) / DRAGON_H)
+    : Math.min((w * 0.40) / DRAGON_W, (h * 0.38) / DRAGON_H)
+  const groundY = h * (portrait ? 0.74 : 0.84)
+  const dragonX = portrait ? 158 * ds + w * 0.02 : Math.max(155 * ds, w * 0.24)
+  // Ice block on the right, sized to enclose the (smaller) friend, tail and all.
+  const fs = ds * FRIEND_SCALE
+  const iceW = 320 * fs, iceH = 250 * fs
+  const iceX = portrait ? w - iceW * 0.5 - w * 0.03 : Math.min(w * 0.74, w - iceW * 0.6 - 24)
+  return { w, h, portrait, ds, fs, groundY, dragonX, ice: { x: iceX, w: iceW, h: iceH } }
 }
 
 // ── Background bake ────────────────────────────────────────────────────────
-// Dusk sky (lavender → powder blue → warm cream at the horizon), faint stars,
-// two hill bands in eucalyptus/sage, and the two posts the lantern string
-// hangs from. Drawn once per resize.
+// Cool dusk sky (lavender → powder blue → pale cream at the horizon), faint
+// stars, far hills, sage near ground with snow patches. Drawn once per resize.
 function bakeBackground(bg, L, dpr) {
   const { w, h, groundY } = L
   bg.width = Math.round(w * dpr)
@@ -103,61 +89,45 @@ function bakeBackground(bg, L, dpr) {
 
   const sky = g.createLinearGradient(0, 0, 0, groundY)
   sky.addColorStop(0, '#8C85B8')
-  sky.addColorStop(0.45, '#A9B6D6')
-  sky.addColorStop(0.85, '#E7D9C4')
-  sky.addColorStop(1, '#F1E3C6')
+  sky.addColorStop(0.5, '#A9B9D8')
+  sky.addColorStop(0.88, '#E3E2DA')
+  sky.addColorStop(1, '#EDE6D6')
   g.fillStyle = sky
   g.fillRect(0, 0, w, h)
 
   const r = rng(7)
   for (let i = 0; i < 40; i++) {
-    const x = r() * w, y = r() * groundY * 0.55
+    const x = r() * w, y = r() * groundY * 0.5
     g.fillStyle = `rgba(255,250,235,${0.25 + r() * 0.45})`
     g.beginPath(); g.arc(x, y, 0.6 + r() * 1.3, 0, Math.PI * 2); g.fill()
   }
 
-  // far hills
   g.fillStyle = '#9FBFB4'
   g.beginPath()
   g.moveTo(0, groundY - h * 0.12)
   for (let x = 0; x <= w; x += w / 8) g.lineTo(x, groundY - h * (0.10 + 0.05 * Math.sin(x / w * 5.1 + 1)))
   g.lineTo(w, h); g.lineTo(0, h); g.closePath(); g.fill()
 
-  // posts for the lantern string
-  const { x0, y0, x1, y1 } = L.string
-  g.strokeStyle = '#6E5A4A'
-  g.lineCap = 'round'
-  g.lineWidth = Math.max(4, L.lanternR * 0.28)
-  const posts = L.string.leftPost ? [[x0, y0], [x1, y1]] : [[x1, y1]]
-  for (const [px, py] of posts) {
-    g.beginPath(); g.moveTo(px, groundY + 6); g.lineTo(px, py - 6); g.stroke()
-    g.fillStyle = '#D4A056'
-    g.beginPath(); g.arc(px, py - 8, g.lineWidth * 0.9, 0, Math.PI * 2); g.fill()
-  }
-
-  // near ground
   const grd = g.createLinearGradient(0, groundY - 20, 0, h)
-  grd.addColorStop(0, '#6D9B8A')
-  grd.addColorStop(1, '#4A7F6D')
+  grd.addColorStop(0, '#7FA898')
+  grd.addColorStop(1, '#55877A')
   g.fillStyle = grd
   g.beginPath()
   g.moveTo(0, groundY - 8)
-  g.quadraticCurveTo(w * 0.3, groundY - 26, w * 0.6, groundY - 4)
-  g.quadraticCurveTo(w * 0.85, groundY + 10, w, groundY - 10)
+  g.quadraticCurveTo(w * 0.3, groundY - 24, w * 0.6, groundY - 2)
+  g.quadraticCurveTo(w * 0.85, groundY + 8, w, groundY - 6)
   g.lineTo(w, h); g.lineTo(0, h); g.closePath(); g.fill()
 
-  // a few grass tufts
-  g.strokeStyle = 'rgba(62,94,82,0.55)'
-  g.lineWidth = 2
+  g.fillStyle = 'rgba(241,244,246,0.3)'
   const r2 = rng(3)
-  for (let i = 0; i < 26; i++) {
-    const x = r2() * w, y = groundY + 6 + r2() * (h - groundY) * 0.8
-    g.beginPath(); g.moveTo(x, y); g.lineTo(x - 3, y - 7); g.moveTo(x, y); g.lineTo(x + 3, y - 8); g.stroke()
+  for (let i = 0; i < 6; i++) {
+    const x = r2() * w, y = groundY + 14 + r2() * (h - groundY) * 0.7
+    g.beginPath(); g.ellipse(x, y, 18 + r2() * 30, 4 + r2() * 4, 0, 0, Math.PI * 2); g.fill()
   }
 }
 
 // ── Scene ──────────────────────────────────────────────────────────────────
-export function createDragonScene({ canvas, bgCanvas, getStrength, onPhase, onLanternLit, onFinished, sound }) {
+export function createDragonScene({ canvas, bgCanvas, getStrength, onPhase, onMelt, onFinished, sound }) {
   const ctx = canvas.getContext('2d')
   let L = null
   let dpr = 1
@@ -165,43 +135,53 @@ export function createDragonScene({ canvas, bgCanvas, getStrength, onPhase, onLa
   let last = 0
   let clock = 0
 
-  // sprites (CSS-px sized at draw time)
   const S_CORE  = makeSprite(64, [[0, 'rgba(255,240,205,0.9)'], [0.4, 'rgba(252,214,150,0.6)'], [1, 'rgba(250,200,140,0)']])
   const S_FLAME = makeSprite(64, [[0, 'rgba(250,196,110,0.95)'], [0.5, 'rgba(236,160,80,0.55)'], [1, 'rgba(230,140,70,0)']])
   const S_EMBER = makeSprite(64, [[0, 'rgba(236,150,110,0.45)'], [0.5, 'rgba(210,130,120,0.18)'], [1, 'rgba(180,100,130,0)']])
-  const S_GLOW  = makeSprite(128, [[0, 'rgba(255,214,140,0.55)'], [0.35, 'rgba(244,184,110,0.25)'], [1, 'rgba(240,170,100,0)']])
+  const S_STEAM = makeSprite(64, [[0, 'rgba(250,252,255,0.55)'], [0.6, 'rgba(240,246,252,0.22)'], [1, 'rgba(235,242,250,0)']])
+  const S_GLINT = makeSprite(32, [[0, 'rgba(255,255,255,0.95)'], [1, 'rgba(255,255,255,0)']])
 
-  // particle pool — struct-of-arrays, no per-frame allocation
+  // fire pool
   const px = new Float32Array(MAX_PARTICLES), py = new Float32Array(MAX_PARTICLES)
   const pvx = new Float32Array(MAX_PARTICLES), pvy = new Float32Array(MAX_PARTICLES)
   const plife = new Float32Array(MAX_PARTICLES), pmax = new Float32Array(MAX_PARTICLES)
   const psize = new Float32Array(MAX_PARTICLES)
   let emitAcc = 0
+  // steam pool (rises where the fire meets the ice)
+  const stx = new Float32Array(STEAM), sty = new Float32Array(STEAM)
+  const stvx = new Float32Array(STEAM), stvy = new Float32Array(STEAM), stl = new Float32Array(STEAM)
+  let steamAcc = 0
+  // drip pool (falls from the ice while it melts)
+  const dx = new Float32Array(DRIPS), dy = new Float32Array(DRIPS), dvy = new Float32Array(DRIPS), dl = new Float32Array(DRIPS)
+  let dripAcc = 0
 
-  // sparkles when a lantern lights (gentle, few, slow)
-  const SPARKS = 36
-  const sx = new Float32Array(SPARKS), sy = new Float32Array(SPARKS)
-  const svx = new Float32Array(SPARKS), svy = new Float32Array(SPARKS), slife = new Float32Array(SPARKS)
+  // ice state
+  let heat = 0          // total heat poured in
+  let stepsDone = 0     // melt steps completed
+  let melt = 0          // displayed melt 0..1 (eases toward the heat poured in)
+  let meltingFor = 0    // seconds of recent melting (drives drips + wet sheen)
+  let iceGone = 0       // 0..1 final fall-away
+  const cr = rng(11)
+  const CRACKS = Array.from({ length: 5 }, () => ({ u: 0.2 + cr() * 0.6, v: 0.15 + cr() * 0.5, a: cr() * Math.PI, l: 0.18 + cr() * 0.18 }))
 
-  const lanterns = Array.from({ length: LANTERN_COUNT }, () => ({ heat: 0, lit: 0, litAt: -1 }))
-  let target = 0
-
-  const rig = { puff: 0, exhale: 0, glow: 0, blep: 0, blink: 0, aim: -0.3, t: 0 }
+  const rig = { puff: 0, exhale: 0, glow: 0, happy: 0, sleep: 0, blink: 0, aim: 0, t: 0 }
+  const friend = { puff: 0, exhale: 0, glow: 0, happy: 0, sleep: 1, blink: 0, aim: 0, t: 0 }
+  let friendHop = 0
   let blinkAt = 2.5
 
   let phase = 'ready'
-  let phaseT = 0           // ms in phase
-  let fireT = 0            // ms of fire this breath
+  let phaseT = 0
+  let fireT = 0
   let quietT = 0
   let breathStarted = false
-  let litThisBreath = false
+  let steppedThisBreath = false
   let hinted = false
   let strength = 0
 
   function setPhase(p) {
     phase = p
     phaseT = 0
-    onPhase?.(p, { target, lit: lanterns.filter((l) => l.lit > 0).length })
+    onPhase?.(p, { steps: stepsDone })
   }
 
   function resize() {
@@ -214,41 +194,31 @@ export function createDragonScene({ canvas, bgCanvas, getStrength, onPhase, onLa
     if (bgCanvas) bakeBackground(bgCanvas, L, dpr)
   }
 
-  function lanternPos(i, t) {
-    const ln = L.lanterns[i]
-    const swing = Math.sin(t * 1.1 + i * 1.7) * 0.05 + (i === target && phase === 'exhale' ? strength * 0.08 * Math.sin(t * 7) : 0)
-    return {
-      x: ln.sx + Math.sin(swing) * ln.drop,
-      y: ln.sy + Math.cos(swing) * ln.drop,
-      swing,
-    }
+  // current ice rectangle (shrinks from the top and sides as it melts)
+  function iceRect() {
+    const m = melt
+    const w = L.ice.w * (1 - 0.18 * m)
+    const h = L.ice.h * (1 - 0.42 * m)
+    return { x: L.ice.x - w / 2, y: L.groundY - h, w, h, r: 10 + 28 * m }
   }
 
-  function emit(n, mx, my, tx, ty, s) {
-    const dx = tx - mx, dy = ty - my
-    const dist = Math.hypot(dx, dy) || 1
-    const ang = Math.atan2(dy, dx)
+  function firstFree(arr, n) { for (let i = 0; i < n; i++) if (arr[i] <= 0) return i; return -1 }
+
+  function emitFire(n, mx, my, tx, ty, s) {
+    const ddx = tx - mx, ddy = ty - my
+    const dist = Math.hypot(ddx, ddy) || 1
+    const ang = Math.atan2(ddy, ddx)
     for (let k = 0; k < n; k++) {
-      let slot = -1
-      for (let i = 0; i < MAX_PARTICLES; i++) if (plife[i] <= 0) { slot = i; break }
-      if (slot < 0) return
+      const i = firstFree(plife, MAX_PARTICLES)
+      if (i < 0) return
       const life = 0.55 + Math.random() * 0.35
-      // weak breath falls short of the lantern, strong breath reaches it
-      const reach = dist * (0.45 + 0.75 * s)
+      const reach = dist * (0.45 + 0.75 * s)   // weak breath falls short, strong reaches
       const speed = reach / (life * 0.75)
       const a = ang + (Math.random() - 0.5) * (0.32 - 0.12 * s)
-      px[slot] = mx; py[slot] = my
-      pvx[slot] = Math.cos(a) * speed; pvy[slot] = Math.sin(a) * speed
-      plife[slot] = life; pmax[slot] = life
-      psize[slot] = L.ds * (16 + 18 * s) * (0.7 + Math.random() * 0.6)
-    }
-  }
-
-  function sparkle(x, y) {
-    for (let i = 0; i < SPARKS; i++) {
-      const a = Math.random() * Math.PI * 2, v = 10 + Math.random() * 30
-      sx[i] = x; sy[i] = y; svx[i] = Math.cos(a) * v; svy[i] = Math.sin(a) * v - 18
-      slife[i] = 1.2 + Math.random() * 1.2
+      px[i] = mx; py[i] = my
+      pvx[i] = Math.cos(a) * speed; pvy[i] = Math.sin(a) * speed
+      plife[i] = pmax[i] = life
+      psize[i] = L.ds * (16 + 18 * s) * (0.7 + Math.random() * 0.6)
     }
   }
 
@@ -259,7 +229,6 @@ export function createDragonScene({ canvas, bgCanvas, getStrength, onPhase, onLa
     strength = getStrength(dtMs)
     const t = clock
 
-    // blink
     if (t > blinkAt) { rig.blink = 1; if (t > blinkAt + 0.14) { rig.blink = 0; blinkAt = t + 2.5 + Math.random() * 3 } }
 
     switch (phase) {
@@ -277,7 +246,7 @@ export function createDragonScene({ canvas, bgCanvas, getStrength, onPhase, onLa
         sound?.inhale(u < 1 ? Math.sin(Math.PI * clamp01(u)) : 0)
         if (u >= 1) {
           sound?.inhale(0)
-          breathStarted = false; litThisBreath = false; hinted = false
+          breathStarted = false; steppedThisBreath = false; hinted = false
           fireT = 0; quietT = 0
           setPhase('exhale')
         }
@@ -291,26 +260,23 @@ export function createDragonScene({ canvas, bgCanvas, getStrength, onPhase, onLa
         if (s > EXHALE_ON) breathStarted = true
         if (breathStarted) {
           fireT += dtMs
-          // the dragon deflates as the fire goes out
           rig.puff = Math.max(0, rig.puff - s * dt / 2.4)
           rig.glow = Math.max(rig.puff, s)
-          const ln = lanterns[target]
-          if (ln && !litThisBreath) {
-            ln.heat += s * dt
-            if (ln.heat >= LANTERN_HEAT) {
-              ln.heat = LANTERN_HEAT
-              ln.litAt = clock
-              litThisBreath = true
-              const p = lanternPos(target, clock)
-              sparkle(p.x, p.y + L.lanternR * 0.4)
-              sound?.chime(target)
-              onLanternLit?.(target)
+          if (!steppedThisBreath) {
+            // heat only counts toward the current step; one step per breath
+            heat = Math.min(heat + s * dt, (stepsDone + 1) * STEP_HEAT)
+            if (s > 0.1) meltingFor = 1.2
+            if (heat >= (stepsDone + 1) * STEP_HEAT - 1e-6) {
+              stepsDone++
+              steppedThisBreath = true
+              sound?.chime(stepsDone - 1)
+              onMelt?.(stepsDone)
             }
           }
           quietT = s < EXHALE_OFF ? quietT + dtMs : 0
           if ((quietT > EXHALE_END_MS && fireT > EXHALE_MIN_MS) || fireT > EXHALE_MAX_MS) {
             sound?.fire(0)
-            setPhase('blep')
+            setPhase('settle')
           }
         } else if (!hinted && phaseT > HINT_AFTER_MS) {
           hinted = true
@@ -319,113 +285,174 @@ export function createDragonScene({ canvas, bgCanvas, getStrength, onPhase, onLa
         break
       }
 
-      case 'blep': {
-        const u = phaseT / BLEP_MS
+      case 'settle':
         rig.exhale += (0 - rig.exhale) * 0.25
-        rig.puff += (0 - rig.puff) * 0.08
+        rig.puff += (0.05 - rig.puff) * 0.06
         rig.glow += (0.1 - rig.glow) * 0.05
-        rig.blep = u < 0.2 ? easeInOut(u / 0.2) : u > 0.8 ? 1 - easeInOut((u - 0.8) / 0.2) : 1
-        if (u >= 1) {
-          rig.blep = 0
-          if (litThisBreath) target++
-          if (target >= LANTERN_COUNT) setPhase('finale')
-          else setPhase('rest')
-        }
+        if (phaseT >= SETTLE_MS) setPhase(stepsDone >= MELT_BREATHS ? 'wake' : 'rest')
         break
-      }
 
       case 'rest':
         rig.puff += (0.05 - rig.puff) * 0.06
         if (phaseT >= REST_MS) setPhase('inhale')
         break
 
-      case 'finale': {
-        const u = phaseT / FINALE_MS
-        rig.puff = 0.08 + 0.05 * Math.sin(t * 1.4)
-        rig.glow += (0.35 - rig.glow) * 0.03
-        rig.blep = u > 0.35 && u < 0.6 ? 1 : rig.blep * 0.9
-        if (phaseT >= FINALE_MS && phaseT - dtMs < FINALE_MS) onFinished?.()
+      case 'wake': {
+        // the last of the ice falls away, the friend stirs, stretches, opens its eyes, hops
+        const u = phaseT / WAKE_MS
+        iceGone = clamp01(u / 0.35)
+        friend.sleep = u < 0.45 ? 1 : 0
+        friend.puff = u > 0.3 && u < 0.5 ? 0.5 * Math.sin((u - 0.3) / 0.2 * Math.PI) : friend.puff * 0.95
+        friendHop = u > 0.55 ? Math.abs(Math.sin((u - 0.55) / 0.45 * Math.PI * 2)) * (1 - (u - 0.55) / 0.45) : 0
+        friend.happy = u > 0.6 ? 1 : 0
+        rig.happy = u > 0.65 ? 1 : 0
+        if (u >= 1) setPhase('finale')
         break
       }
+
+      case 'finale':
+        rig.puff = 0.08 + 0.05 * Math.sin(t * 1.4)
+        friend.puff = 0.08 + 0.05 * Math.sin(t * 1.4 + 1)
+        rig.glow += (0.25 - rig.glow) * 0.03
+        if (phaseT >= FINALE_MS && phaseT - dtMs < FINALE_MS) onFinished?.()
+        break
     }
 
-    // lanterns light up smoothly
-    for (const ln of lanterns) {
-      if (ln.litAt >= 0) ln.lit = clamp01((clock - ln.litAt) / (LIGHT_UP_MS / 1000))
-    }
+    // displayed melt eases toward the heat poured in, so the ice melts while
+    // the fire is on it rather than jumping
+    const target = Math.min(1, heat / (MELT_BREATHS * STEP_HEAT))
+    melt += (target - melt) * Math.min(1, dt * 2.5)
+    meltingFor = Math.max(0, meltingFor - dt)
 
-    // aim toward the current lantern
+    // the friend stirs a little once the ice gets thin
+    friend.t = t * 0.6
+    if (phase !== 'wake' && phase !== 'finale') friend.puff = melt > 0.55 ? 0.04 * Math.sin(t * 1.2) : 0
+
     if (L) {
-      const ti = Math.min(target, LANTERN_COUNT - 1)
-      const tp = lanternPos(ti, t)
+      const ir = iceRect()
+      const tx = ir.x + ir.w * 0.3, ty = ir.y + ir.h * 0.45
       const m = mouthPoint(rig)
       const mx = L.dragonX + m.x * L.ds, my = L.groundY + m.y * L.ds
-      const want = Math.max(-0.75, Math.min(0.25, Math.atan2(tp.y - my, tp.x - mx)))
+      const want = Math.max(-0.75, Math.min(0.3, Math.atan2(ty - my, tx - mx)))
       rig.aim += (want - rig.aim) * 0.1
 
-      // fire
       if (phase === 'exhale' && strength > 0.04) {
         emitAcc += dt * (40 + 170 * strength)
         const n = emitAcc | 0
         emitAcc -= n
-        if (n) emit(n, mx, my, tp.x, tp.y + L.lanternR * 0.3, strength)
-      } else emitAcc = 0
+        if (n) emitFire(n, mx, my, tx, ty, strength)
+        steamAcc += dt * 18 * strength
+        while (steamAcc >= 1) {
+          steamAcc -= 1
+          const i = firstFree(stl, STEAM)
+          if (i < 0) break
+          stx[i] = ir.x + ir.w * (0.05 + Math.random() * 0.4); sty[i] = ir.y + ir.h * (0.2 + Math.random() * 0.5)
+          stvx[i] = (Math.random() - 0.3) * 12; stvy[i] = -20 - Math.random() * 20
+          stl[i] = 1.6 + Math.random() * 1.2
+        }
+      }
+      // drips while melting, and a last burst as the ice falls away
+      const dripRate = meltingFor > 0 ? 6 : phase === 'wake' && iceGone < 1 ? 14 : 0
+      dripAcc += dt * dripRate
+      while (dripAcc >= 1) {
+        dripAcc -= 1
+        const i = firstFree(dl, DRIPS)
+        if (i < 0) break
+        dx[i] = Math.random() < 0.5 ? ir.x + 4 + Math.random() * 6 : ir.x + ir.w - 4 - Math.random() * 6
+        if (Math.random() < 0.4) dx[i] = ir.x + Math.random() * ir.w
+        dy[i] = ir.y + ir.h * (0.3 + Math.random() * 0.6)
+        dvy[i] = 10 + Math.random() * 20
+        dl[i] = 1
+      }
     }
     rig.t = t
   }
 
   // ── Drawing ──
-  function drawLantern(i, t) {
-    const ln = lanterns[i]
-    const { x, y, swing } = lanternPos(i, t)
-    const R = L.lanternR
-    const anchor = L.lanterns[i]
-    const lit = ln.lit
-    const warm = Math.max(lit, (ln.heat / LANTERN_HEAT) * 0.45)
-    const flick = 0.92 + 0.08 * Math.sin(t * 8 + i) * Math.sin(t * 5.1 + i * 2)
+  function roundRectPath(x, y, w, h, rTop, rBot) {
+    ctx.beginPath()
+    ctx.moveTo(x + rTop, y)
+    ctx.lineTo(x + w - rTop, y)
+    ctx.quadraticCurveTo(x + w, y, x + w, y + rTop)
+    ctx.lineTo(x + w, y + h - rBot)
+    ctx.quadraticCurveTo(x + w, y + h, x + w - rBot, y + h)
+    ctx.lineTo(x + rBot, y + h)
+    ctx.quadraticCurveTo(x, y + h, x, y + h - rBot)
+    ctx.lineTo(x, y + rTop)
+    ctx.quadraticCurveTo(x, y, x + rTop, y)
+    ctx.closePath()
+  }
 
-    // cord
-    ctx.strokeStyle = 'rgba(80,64,60,0.8)'
-    ctx.lineWidth = 1.5
-    ctx.beginPath(); ctx.moveTo(anchor.sx, anchor.sy); ctx.lineTo(x, y - R * 0.95); ctx.stroke()
+  function drawFriendAndIce(t) {
+    const ir = iceRect()
+    const fade = 1 - iceGone
 
-    // halo
-    if (warm > 0.02) {
-      ctx.globalCompositeOperation = 'lighter'
-      ctx.globalAlpha = warm * flick
-      const hr = R * (3.2 + 0.6 * lit)
-      ctx.drawImage(S_GLOW, x - hr, y - hr, hr * 2, hr * 2)
-      ctx.globalAlpha = 1
-      ctx.globalCompositeOperation = 'source-over'
-    }
+    // puddle grows as the ice melts
+    ctx.fillStyle = 'rgba(190,220,236,0.55)'
+    ctx.beginPath()
+    ctx.ellipse(L.ice.x, L.groundY + 3, L.ice.w * (0.45 + 0.45 * melt), 5 + 8 * melt, 0, 0, Math.PI * 2)
+    ctx.fill()
+
+    // the friend, mirrored to face the player's dragon
+    ctx.save()
+    ctx.translate(L.ice.x - 22 * L.fs, L.groundY - friendHop * 14 * L.ds)
+    ctx.scale(-L.fs, L.fs)
+    ctx.fillStyle = 'rgba(40,70,60,0.2)'
+    ctx.beginPath(); ctx.ellipse(10, 2, 100, 10, 0, 0, Math.PI * 2); ctx.fill()
+    drawDragon(ctx, friend, FRIEND_PALETTE)
+    ctx.restore()
+
+    if (fade <= 0.001) return
+    ctx.globalAlpha = fade
+    // ice body: translucent, frostier (more opaque) while thick
+    const frost = 0.78 - 0.5 * melt
+    const grad = ctx.createLinearGradient(ir.x, ir.y, ir.x + ir.w, ir.y + ir.h)
+    grad.addColorStop(0, `rgba(226,242,250,${frost})`)
+    grad.addColorStop(0.55, `rgba(196,226,242,${frost * 0.85})`)
+    grad.addColorStop(1, `rgba(170,208,232,${frost})`)
+    roundRectPath(ir.x, ir.y, ir.w, ir.h, ir.r, 8)
+    ctx.fillStyle = grad
+    ctx.fill()
+    ctx.lineWidth = 2.5
+    ctx.strokeStyle = 'rgba(255,255,255,0.85)'
+    ctx.stroke()
 
     ctx.save()
-    ctx.translate(x, y)
-    ctx.rotate(-swing)
-    // caps
-    ctx.fillStyle = '#6E5A4A'
-    ctx.beginPath(); ctx.roundRect(-R * 0.45, -R * 1.02, R * 0.9, R * 0.22, 3); ctx.fill()
-    ctx.beginPath(); ctx.roundRect(-R * 0.4, R * 0.82, R * 0.8, R * 0.2, 3); ctx.fill()
-    // paper body: blend muted lavender-cream → warm glowing amber
-    const r0 = 214 + (255 - 214) * warm, g0 = 206 + (214 - 206) * warm, b0 = 222 + (150 - 222) * warm
-    ctx.fillStyle = `rgb(${r0 | 0},${g0 | 0},${b0 | 0})`
-    ctx.beginPath(); ctx.ellipse(0, 0, R * 0.82, R * 0.9, 0, 0, Math.PI * 2); ctx.fill()
-    if (warm > 0.02) {
-      ctx.globalAlpha = warm * flick
-      ctx.drawImage(S_CORE, -R * 0.7, -R * 0.7, R * 1.4, R * 1.4)
-      ctx.globalAlpha = 1
+    ctx.clip()
+    // shine streaks
+    ctx.strokeStyle = 'rgba(255,255,255,0.5)'
+    ctx.lineWidth = Math.max(3, ir.w * 0.05)
+    ctx.beginPath()
+    ctx.moveTo(ir.x + ir.w * 0.12, ir.y + ir.h * 0.55); ctx.lineTo(ir.x + ir.w * 0.45, ir.y + ir.h * 0.08)
+    ctx.moveTo(ir.x + ir.w * 0.2, ir.y + ir.h * 0.75); ctx.lineTo(ir.x + ir.w * 0.36, ir.y + ir.h * 0.5)
+    ctx.stroke()
+    // warm wet sheen where the fire is melting it
+    if (meltingFor > 0) {
+      ctx.fillStyle = `rgba(255,236,200,${0.18 * Math.min(1, meltingFor)})`
+      ctx.beginPath(); ctx.ellipse(ir.x + ir.w * 0.2, ir.y + ir.h * 0.45, ir.w * 0.35, ir.h * 0.4, 0, 0, Math.PI * 2); ctx.fill()
     }
-    // ribs
-    ctx.strokeStyle = `rgba(110,90,74,${0.35 + 0.2 * (1 - warm)})`
-    ctx.lineWidth = 1.4
-    for (const k of [-0.45, 0, 0.45]) {
-      ctx.beginPath(); ctx.ellipse(0, 0, R * 0.82 * Math.abs(k) + 0.1, R * 0.9, 0, 0, Math.PI * 2); ctx.stroke()
+    // a crack appears with each breath
+    ctx.strokeStyle = 'rgba(255,255,255,0.75)'
+    ctx.lineWidth = 1.6
+    for (let i = 0; i < Math.min(stepsDone, CRACKS.length); i++) {
+      const c = CRACKS[i]
+      const cx0 = ir.x + ir.w * c.u, cy0 = ir.y + ir.h * c.v
+      const len = ir.w * c.l
+      ctx.beginPath()
+      ctx.moveTo(cx0, cy0)
+      ctx.lineTo(cx0 + Math.cos(c.a) * len * 0.5, cy0 + Math.sin(c.a) * len * 0.5)
+      ctx.lineTo(cx0 + Math.cos(c.a + 0.6) * len, cy0 + Math.sin(c.a + 0.6) * len)
+      ctx.stroke()
     }
-    // tassel
-    ctx.strokeStyle = '#D4A056'
-    ctx.lineWidth = 2
-    ctx.beginPath(); ctx.moveTo(0, R * 1.02); ctx.lineTo(Math.sin(t * 2 + i) * 2, R * 1.45); ctx.stroke()
     ctx.restore()
+
+    // a slow glint sliding along the top edge
+    const gx = ir.x + ((t * 0.12) % 1.4) * ir.w
+    if (gx < ir.x + ir.w) {
+      const s = 8 * L.ds
+      ctx.drawImage(S_GLINT, gx - s, ir.y + 2 - s, s * 2, s * 2)
+    }
+    ctx.globalAlpha = 1
   }
 
   function draw() {
@@ -434,18 +461,20 @@ export function createDragonScene({ canvas, bgCanvas, getStrength, onPhase, onLa
     ctx.clearRect(0, 0, w, h)
     const t = clock
 
-    // lantern string
-    const { x0, y0, x1, y1, sag } = L.string
-    ctx.strokeStyle = 'rgba(80,64,60,0.75)'
-    ctx.lineWidth = 1.6
-    ctx.beginPath(); ctx.moveTo(x0, y0); ctx.quadraticCurveTo((x0 + x1) / 2, (y0 + y1) / 2 + sag * 2, x1, y1); ctx.stroke()
-    for (let i = 0; i < LANTERN_COUNT; i++) drawLantern(i, t)
+    drawFriendAndIce(t)
 
-    // dragon
+    ctx.fillStyle = 'rgba(200,228,244,0.9)'
+    for (let i = 0; i < DRIPS; i++) {
+      if (dl[i] <= 0) continue
+      ctx.globalAlpha = Math.min(1, dl[i] * 2)
+      ctx.beginPath(); ctx.ellipse(dx[i], dy[i], 2.2, 3.4, 0, 0, Math.PI * 2); ctx.fill()
+    }
+    ctx.globalAlpha = 1
+
+    // the player's dragon
     ctx.save()
     ctx.translate(L.dragonX, L.groundY)
     ctx.scale(L.ds, L.ds)
-    // soft ground shadow
     ctx.fillStyle = 'rgba(40,70,60,0.22)'
     ctx.beginPath(); ctx.ellipse(10, 2, 110 * (1 + 0.1 * rig.puff), 12, 0, 0, Math.PI * 2); ctx.fill()
     drawDragon(ctx, rig)
@@ -458,18 +487,19 @@ export function createDragonScene({ canvas, bgCanvas, getStrength, onPhase, onLa
       const age = 1 - plife[i] / pmax[i]
       const spr = age < 0.22 ? S_CORE : age < 0.6 ? S_FLAME : S_EMBER
       const s = psize[i] * (0.55 + 1.4 * age)
-      ctx.globalAlpha = Math.pow(1 - age, 1.3) * 0.5
+      ctx.globalAlpha = Math.pow(1 - age, 1.3) * 0.42
       ctx.drawImage(spr, px[i] - s, py[i] - s, s * 2, s * 2)
     }
-    // sparkles
-    for (let i = 0; i < SPARKS; i++) {
-      if (slife[i] <= 0) continue
-      ctx.globalAlpha = Math.min(1, slife[i]) * 0.9
-      const s = 3 + 3 * Math.min(1, slife[i])
-      ctx.drawImage(S_CORE, sx[i] - s, sy[i] - s, s * 2, s * 2)
+    ctx.globalCompositeOperation = 'source-over'
+
+    // steam (soft, normal blend)
+    for (let i = 0; i < STEAM; i++) {
+      if (stl[i] <= 0) continue
+      const s = (10 + 22 * (1 - Math.min(1, stl[i] / 2))) * L.ds
+      ctx.globalAlpha = Math.min(1, stl[i]) * 0.7
+      ctx.drawImage(S_STEAM, stx[i] - s, sty[i] - s, s * 2, s * 2)
     }
     ctx.globalAlpha = 1
-    ctx.globalCompositeOperation = 'source-over'
   }
 
   function integrate(dt) {
@@ -477,15 +507,20 @@ export function createDragonScene({ canvas, bgCanvas, getStrength, onPhase, onLa
       if (plife[i] <= 0) continue
       plife[i] -= dt
       pvx[i] *= 1 - 0.9 * dt
-      pvy[i] = pvy[i] * (1 - 0.9 * dt) - 90 * dt   // buoyancy: flames curl upward
+      pvy[i] = pvy[i] * (1 - 0.9 * dt) - 90 * dt
       px[i] += pvx[i] * dt
       py[i] += pvy[i] * dt
     }
-    for (let i = 0; i < SPARKS; i++) {
-      if (slife[i] <= 0) continue
-      slife[i] -= dt
-      svx[i] *= 1 - 1.5 * dt; svy[i] = svy[i] * (1 - 1.5 * dt) - 6 * dt
-      sx[i] += svx[i] * dt; sy[i] += svy[i] * dt
+    for (let i = 0; i < STEAM; i++) {
+      if (stl[i] <= 0) continue
+      stl[i] -= dt
+      stx[i] += stvx[i] * dt; sty[i] += stvy[i] * dt
+    }
+    for (let i = 0; i < DRIPS; i++) {
+      if (dl[i] <= 0) continue
+      dvy[i] += 260 * dt
+      dy[i] += dvy[i] * dt
+      if (L && dy[i] >= L.groundY) dl[i] = 0
     }
   }
 
@@ -509,11 +544,9 @@ export function createDragonScene({ canvas, bgCanvas, getStrength, onPhase, onLa
   return {
     start() { if (phase === 'ready') setPhase('inhale') },
     get phase() { return phase },
-    // test hook: snapshot the rig/lantern state
-    debug: () => ({ phase, target, rig: { ...rig }, heat: lanterns.map((l) => l.heat) }),
+    debug: () => ({ phase, stepsDone, melt, heat }),
     destroy() { cancelAnimationFrame(raf); ro.disconnect() },
   }
 }
 
-// exported for the offline render check
 export { computeLayout, bakeBackground }

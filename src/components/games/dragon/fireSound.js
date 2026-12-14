@@ -4,8 +4,8 @@
 //
 //   inhale(level)  soft airy rise while the dragon breathes in (bright pink noise)
 //   fire(level)    warm rumbling whoosh that follows breath strength (brown noise)
-//   chime(i)       a gentle two-partial bell when lantern i lights, rising
-//                  through a pentatonic scale lantern by lantern
+//   chime(i)       a gentle two-partial bell each time the ice melts a step, rising
+//                  through a pentatonic scale breath by breath
 //
 // One graph on the shared AudioContext; per-frame cost is two setTargetAtTime
 // calls. Levels are kept low: the mic listens with echoCancellation on, but the

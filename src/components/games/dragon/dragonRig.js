@@ -8,7 +8,8 @@
 //   puff    0..1  inhale fullness: body + cheeks swell, head tilts back, wings lift
 //   exhale  0..1  fire strength: jaw opens, body leans in, squash
 //   glow    0..1  chest embers
-//   blep    0..1  tongue out, happy squint
+//   happy   0..1  happy ^ ^ squint
+//   sleep   0..1  sleeping eyes (closed, lids curved down) — the frozen friend
 //   blink   0..1  eyelid closure
 //   aim     rad   where the head points while breathing fire (0 = straight right)
 //   t       s     clock for idle motion (tail sway, ember flicker)
@@ -21,7 +22,7 @@
 export const DRAGON_W = 300
 export const DRAGON_H = 250
 
-const C = {
+const BASE = {
   body:     '#5B9FAA',   // soft teal (palette: secondary)
   bodyDark: '#467F8A',
   line:     '#3F7682',   // soft outline, a shade of the body (not dark ink)
@@ -31,6 +32,7 @@ const C = {
   wing:     '#9B8FC4',   // lavender
   wingDark: '#7E72A8',
   spike:    '#D4A056',   // warm amber
+  crestLn:  '#B98A45',
   horn:     '#F1E3C6',
   eye:      '#FFF8EC',
   pupil:    '#2E3B45',
@@ -40,6 +42,18 @@ const C = {
   tongueLn: '#C76A7E',
   ember:    '242,182,90',
 }
+
+// Second character: the frozen friend. Same rig, soft lavender + pink crest.
+export const FRIEND_PALETTE = {
+  body: '#A99BD3', bodyDark: '#8C7FBA', line: '#7366A6',
+  belly: '#F1E3C6', bellyLn: '#DCCBA8', freckle: '#BFB3E3',
+  wing: '#8ED1BC', wingDark: '#6FB8A2', spike: '#EBA9B8', horn: '#F1E3C6',
+  eye: '#FFF8EC', pupil: '#2E3B45', cheek: '#E89A9A', mouth: '#5A3346',
+  tongue: '#EE8FA0', tongueLn: '#C76A7E', ember: '242,182,90',
+}
+
+// Active palette — swapped for the duration of one drawDragon call.
+let C = BASE
 
 const clamp01 = (v) => (v < 0 ? 0 : v > 1 ? 1 : v)
 
@@ -87,7 +101,12 @@ function fillStroke(ctx, fill, stroke = C.line, lw = 2.5) {
   if (stroke) { ctx.lineWidth = lw; ctx.strokeStyle = stroke; ctx.stroke() }
 }
 
-export function drawDragon(ctx, r) {
+export function drawDragon(ctx, r, palette = BASE) {
+  C = palette
+  try { drawBody(ctx, r) } finally { C = BASE }
+}
+
+function drawBody(ctx, r) {
   const f = bodyFrame(r)
   const { sx, sy, lean } = f
   const t = r.t
@@ -149,7 +168,7 @@ export function drawDragon(ctx, r) {
     ctx.quadraticCurveTo(bx + nx * len * 0.6 - ny * 8, by + ny * len * 0.6 + nx * 8, tx, ty)
     ctx.quadraticCurveTo(bx + nx * len * 0.4 + ny * 6, by + ny * len * 0.4 - nx * 6, bx + ny * 11, by - nx * 11)
     ctx.closePath()
-    fillStroke(ctx, C.spike, '#B98A45', 2)
+    fillStroke(ctx, C.spike, C.crestLn || C.line, 2)
   }
 
   // ── Feet (back) ──
@@ -224,12 +243,12 @@ export function drawDragon(ctx, r) {
     ctx.quadraticCurveTo(-4, -26, 2, -30)
     ctx.quadraticCurveTo(8, -22, 9, 6)
     ctx.closePath()
-    fillStroke(ctx, C.spike, '#B98A45', 2)
+    fillStroke(ctx, C.spike, C.crestLn || C.line, 2)
     ctx.restore()
   }
 
   // skull + snout as one silhouette
-  const jaw = clamp01(r.exhale) * 16 + clamp01(r.blep) * 3
+  const jaw = clamp01(r.exhale) * 16
   ctx.beginPath()
   ctx.arc(-6, -24, 48, Math.PI * 0.62, Math.PI * 2.02)
   ctx.bezierCurveTo(56, -44, 98, -40, 102, -14)     // top of snout
@@ -269,26 +288,6 @@ export function drawDragon(ctx, r) {
     ctx.lineWidth = 2.5; ctx.strokeStyle = C.line; ctx.stroke()
   }
 
-  // tongue blep — sticks out of the front of the mouth with a little wobble
-  const b = clamp01(r.blep)
-  if (b > 0.02) {
-    const wob = Math.sin(t * 14) * 2 * b
-    const tl = 8 + 22 * b
-    ctx.save()
-    ctx.translate(86, 6)
-    ctx.rotate(0.55 + wob * 0.03)
-    ctx.beginPath()
-    ctx.moveTo(-7, 0)
-    ctx.lineTo(-7, tl - 7)
-    ctx.arc(0, tl - 7, 7, Math.PI, 0, true)
-    ctx.lineTo(7, 0)
-    ctx.closePath()
-    fillStroke(ctx, C.tongue, C.tongueLn, 2)
-    ctx.beginPath(); ctx.moveTo(0, 3); ctx.lineTo(0, tl - 8)
-    ctx.lineWidth = 1.5; ctx.strokeStyle = C.tongueLn; ctx.stroke()
-    ctx.restore()
-  }
-
   // nostrils — flare on the inhale
   const nf = 1 + 0.6 * r.puff
   ctx.fillStyle = C.line
@@ -299,10 +298,18 @@ export function drawDragon(ctx, r) {
   ctx.fillStyle = 'rgba(244,150,160,0.7)'
   ellipse(ctx, 26, -6, 11 + 5 * r.puff, 8 + 4 * r.puff); ctx.fill()
 
-  // eye — big and round; blinks; happy squint during the blep
-  const squint = Math.max(clamp01(r.blink), b * 0.95)
+  // eye — big and round; blinks; happy squint; sleeping lids
   const ex = 10, ey = -40
-  if (squint < 0.85) {
+  const squint = Math.max(clamp01(r.blink), clamp01(r.happy || 0) * 0.95)
+  if ((r.sleep || 0) > 0.5) {
+    // sleeping: lid line curved down, two little lashes
+    ctx.beginPath()
+    ctx.moveTo(ex - 12, ey - 2)
+    ctx.quadraticCurveTo(ex, ey + 9, ex + 12, ey - 2)
+    ctx.moveTo(ex - 6, ey + 4); ctx.lineTo(ex - 8, ey + 9)
+    ctx.moveTo(ex + 4, ey + 5); ctx.lineTo(ex + 5, ey + 10)
+    ctx.lineWidth = 3; ctx.strokeStyle = C.line; ctx.stroke()
+  } else if (squint < 0.85) {
     const open = 1 - squint
     ellipse(ctx, ex, ey, 15, 17 * open)
     fillStroke(ctx, C.eye, C.line, 2.5)

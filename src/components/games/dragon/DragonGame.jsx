@@ -1,22 +1,23 @@
 // ── DragonGame ────────────────────────────────────────────────────────────────
 // PROOF OF CONCEPT — "Dragon Breath": a big paced breath in, then a long,
-// forceful breath out "like a dragon breathing fire" to light a string of
-// lanterns, one per breath. Ends with five glowing lanterns.
+// forceful breath out "like a dragon breathing fire" to melt a block of ice,
+// one step per breath. After five breaths the ice is gone and the friend
+// dragon frozen inside wakes up.
 //
 // Phase manager + DOM chrome only. The engine (layout, baked bg, loop, rig,
-// particles, lanterns) is dragonScene.js; the dragon itself is drawn from
+// particles, ice, friend) is dragonScene.js; the dragon itself is drawn from
 // shapes in dragonRig.js; breath strength comes from breathInput.js (mic
 // loudness, or a press-and-hold fallback); synthesized audio is fireSound.js.
 //
 // Replaces the earlier Rive spike (which only proved a .riv loads). The rig's
-// inputs (puff / exhale / glow / blep / aim) are the contract a Rive state
+// inputs (puff / exhale / glow / happy / sleep / aim) are the contract a Rive state
 // machine would take if the art moves to Rive later.
 //
 // Layers: bg canvas (baked) + game canvas + DOM chrome (exit, cue text, hold
 // button, start card). No CSS filters, no blend-mode divs.
 
 import { useEffect, useRef, useState } from 'react'
-import { createDragonScene, LANTERN_COUNT } from './dragonScene'
+import { createDragonScene, MELT_BREATHS } from './dragonScene'
 import { createBreathInput } from './breathInput'
 import { createFireSound } from './fireSound'
 import CompletionScreen from '../square/CompletionScreen'
@@ -26,9 +27,10 @@ import { useMutePref } from '../../../hooks/useMutePref'
 const CUES = {
   inhale: 'Breathe in big…',
   exhale: 'Now breathe out like a dragon!',
-  blep:   '',
+  settle: '',
   rest:   '',
-  finale: 'All the lanterns are glowing',
+  wake:   'Your friend is waking up!',
+  finale: 'Hello, friend!',
 }
 const HINT_MIC  = 'Blow toward the phone, or hold the flame button'
 const HINT_HOLD = 'Hold the flame button while you breathe out'
@@ -39,7 +41,7 @@ export default function DragonGame({ onExit }) {
   const [mode, setMode]     = useState(null)      // 'mic' | 'hold'
   const [note, setNote]     = useState('')
   const [holding, setHolding] = useState(false)
-  const [lit, setLit]       = useState(0)
+  const [melted, setMelted] = useState(0)
   const [completionSeconds, setCompletionSeconds] = useState(0)
   const [muted] = useMutePref()
 
@@ -73,7 +75,7 @@ export default function DragonGame({ onExit }) {
         if (p === 'hint') setCue(modeRef.current === 'mic' ? HINT_MIC : HINT_HOLD)
         else setCue(CUES[p] ?? '')
       },
-      onLanternLit: (i) => setLit(i + 1),
+      onMelt: (n) => setMelted(n),
       onFinished: () => finish(),
     })
     sceneRef.current = scene
@@ -160,9 +162,6 @@ export default function DragonGame({ onExit }) {
           >
             {cue}
           </p>
-          <p className="mt-2 font-body text-sm text-white/80" style={{ textShadow: '0 1px 6px rgba(62,94,82,0.4)' }}>
-            {lit} of {LANTERN_COUNT} lanterns
-          </p>
         </div>
       )}
 
@@ -197,7 +196,7 @@ export default function DragonGame({ onExit }) {
           <div className="bg-bg-cream rounded-3xl shadow-xl px-8 py-8 max-w-sm w-full text-center">
             <h1 className="font-display text-3xl font-semibold text-text-forest">Dragon Breath</h1>
             <p className="mt-3 font-body text-text-sage text-lg">
-              Breathe in big, then breathe out like a dragon to light the lanterns.
+              A little dragon is frozen in the ice. Breathe in big, then breathe out like a dragon to melt it.
             </p>
             <button
               onClick={() => begin(true)}
@@ -227,7 +226,7 @@ export default function DragonGame({ onExit }) {
           durationSeconds={completionSeconds}
           onDismiss={() => onExit?.(completionSeconds)}
           showTime={false}
-          message={lit >= LANTERN_COUNT ? 'You lit every lantern!' : `You lit ${lit} lantern${lit === 1 ? '' : 's'}`}
+          message={melted >= MELT_BREATHS ? 'You woke up your friend!' : 'The ice is melting. Come back soon!'}
         />
       )}
     </div>
